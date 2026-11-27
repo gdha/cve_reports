@@ -20,6 +20,7 @@ import argparse
 import bz2
 import csv
 import html as html_mod
+import json
 import os
 import re
 import sys
@@ -494,9 +495,14 @@ def fetch_debian_cves(year, max_results=1000):
             progress.finish()
 
         raw = b"".join(chunks)
-        data = __import__("json").loads(raw)
     except requests.exceptions.RequestException as e:
         print(f"  Error downloading Debian data: {e}", file=sys.stderr)
+        return None
+
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"  Error parsing Debian JSON: {e}", file=sys.stderr)
         return None
 
     # Invert from package-centric to CVE-centric
