@@ -17,10 +17,13 @@ Usage:
 """
 
 import argparse
+import bz2
 import html as html_mod
 import os
+import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from io import StringIO
 
@@ -554,6 +557,212 @@ def fetch_debian_cves(year, max_results=1000):
 
 
 # ===========================================================================
+# Oracle Linux fetcher  (OVAL XML via bz2)
+# ===========================================================================
+
+_OVAL_NS = {
+    "oval":     "http://oval.mitre.org/XMLSchema/oval-definitions-5",
+    "linux":    "http://oval.mitre.org/XMLSchema/oval-definitions-5#linux",
+    "red_hat":  "http://oval.mitre.org/XMLSchema/oval-definitions-5#linux",
+}
+
+# Oracle uses RHEL-style severity names
+ORACLE_SEVERITY_MAP = {
+    "critical":  "critical",
+    "important": "high",
+    "moderate":  "medium",
+    "low":       "low",
+    "n/a":       "unknown",
+}
+
+
+def _oracle_packages_from_criteria(criteria_el):
+    """Extract unique package names from OVAL criteria comment attributes."""
+    packages = []
+    seen = set()
+    if criteria_el is None:
+        return packages
+    for crit in criteria_el.iter("{http://oval.mitre.org/XMLSchema/oval-definitions-5}criterion"):
+        comment = crit.get("comment", "")
+        # Comments look like: "kernel is earlier than 0:5.15.0-..."
+        m = re.match(r"^(\S+) is earlier than ", comment)
+        if m:
+            pkg = m.group(1)
+            if pkg not in seen:
+                packages.append({"name": pkg})
+                seen.add(pkg)
+    return packages
+
+
+def _oracle_affected_versions(metadata_el):
+    """Extract affected Oracle Linux versions from <affected><platform> tags."""
+    versions = []
+    affected = metadata_el.find("oval:affected", _OVAL_NS)
+    if affected is None:
+        return versions
+    for platform in affected.findall("oval:platform", _OVAL_NS):
+        text = (platform.text or "").strip()
+        if text.startswith("Oracle Linux"):
+            ver = text.replace("Oracle Linux", "").strip()
+            versions.append(f"OL{ver}")
+    def sort_key(v):
+        m = re.search(r"\d+", v)
+        return int(m.group()) if m else 99
+    return sorted(set(versions), key=sort_key)
+
+
+def fetch_oracle_cves(year, max_results=1000):
+    """Fetch CVEs from Oracle Linux OVAL XML for a given year.
+
+    Downloads com.oracle.elsa-<year>.xml.bz2 (~1-3MB compressed),
+    decompresses it, and parses the OVAL XML to extract CVE records.
+    """
+    url = f"https://linux.oracle.com/security/oval/com.oracle.elsa-{year}.xml.bz2"
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+    }
+
+    print(f"  Downloading Oracle Linux OVAL data for {year}...", file=sys.stderr)
+    try:
+        response = requests.get(url, headers=headers, timeout=120, stream=True)
+        if response.status_code == 404:
+            print(f"  No OVAL data found for year {year} "
+                  f"(URL returned 404: {url})", file=sys.stderr)
+            return []
+        response.raise_for_status()
+
+        total_size = int(response.headers.get("content-length", 0))
+        progress = ProgressBar(total_size or 1, prefix="Downloading ")
+        chunks = []
+        downloaded = 0
+        for chunk in response.iter_content(chunk_size=256 * 1024):
+            chunks.append(chunk)
+            downloaded += len(chunk)
+            if total_size:
+                progress.current = downloaded
+                progress._render()
+        if total_size:
+            progress.finish()
+
+        raw_bz2 = b"".join(chunks)
+        xml_data = bz2.decompress(raw_bz2)
+    except requests.exceptions.RequestException as e:
+        print(f"  Error downloading Oracle OVAL data: {e}", file=sys.stderr)
+        return None
+    except OSError as e:
+        print(f"  Error decompressing Oracle OVAL data: {e}", file=sys.stderr)
+        return None
+
+    print(f"  Parsing OVAL XML ({len(xml_data) / 1024 / 1024:.1f} MB)...",
+          file=sys.stderr)
+    try:
+        root = ET.fromstring(xml_data)
+    except ET.ParseError as e:
+        print(f"  Error parsing OVAL XML: {e}", file=sys.stderr)
+        return None
+
+    # Each <definition> is an ELSA advisory which may reference multiple CVEs.
+    # We invert: one record per CVE ID (merging advisories that share a CVE).
+    cve_map = {}   # cve_id -> merged record
+    year_prefix = f"CVE-{year}-"
+
+    defs_el = root.find("oval:definitions", _OVAL_NS)
+    if defs_el is None:
+        defs_el = root  # fall back to root scan
+
+    for defn in defs_el.findall("oval:definition", _OVAL_NS):
+        meta = defn.find("oval:metadata", _OVAL_NS)
+        if meta is None:
+            continue
+
+        advisory = meta.find("oval:advisory", _OVAL_NS)
+        if advisory is None:
+            continue
+
+        # Severity of this advisory
+        sev_el = advisory.find("oval:severity", _OVAL_NS)
+        severity_raw = (sev_el.text or "").strip().lower() if sev_el is not None else "n/a"
+        priority = ORACLE_SEVERITY_MAP.get(severity_raw, "unknown")
+
+        # Issue date
+        issued_el = advisory.find("oval:issued", _OVAL_NS)
+        issued = issued_el.get("date", "N/A") if issued_el is not None else "N/A"
+
+        # Description (title is more concise than the long description block)
+        title_el = meta.find("oval:title", _OVAL_NS)
+        description = (title_el.text or "").strip() if title_el is not None else ""
+
+        # Packages from criteria
+        criteria = defn.find("oval:criteria", _OVAL_NS)
+        packages = _oracle_packages_from_criteria(criteria)
+
+        # Affected OL versions
+        affected_versions = _oracle_affected_versions(meta)
+
+        # Each <cve> element in advisory is one CVE
+        for cve_el in advisory.findall("oval:cve", _OVAL_NS):
+            cve_id = (cve_el.text or "").strip()
+            if not cve_id.startswith(year_prefix):
+                continue
+
+            if cve_id not in cve_map:
+                cve_map[cve_id] = {
+                    "id": cve_id,
+                    "priority": priority,
+                    "status": "fixed",
+                    "published": issued,
+                    "description": description,
+                    "packages": [],
+                    "affected_versions": [],
+                    "_pkg_seen": set(),
+                    "_ver_seen": set(),
+                }
+
+            entry = cve_map[cve_id]
+
+            # Upgrade severity if this advisory is worse
+            rank = {"critical": 0, "high": 1, "medium": 2,
+                    "low": 3, "negligible": 4, "unknown": 5}
+            if rank.get(priority, 5) < rank.get(entry["priority"], 5):
+                entry["priority"] = priority
+
+            # Merge packages
+            for pkg in packages:
+                if pkg["name"] not in entry["_pkg_seen"]:
+                    entry["packages"].append(pkg)
+                    entry["_pkg_seen"].add(pkg["name"])
+
+            # Merge affected versions
+            for ver in affected_versions:
+                if ver not in entry["_ver_seen"]:
+                    entry["affected_versions"].append(ver)
+                    entry["_ver_seen"].add(ver)
+
+        if len(cve_map) >= max_results:
+            break
+
+    # Clean up internal tracking sets and sort
+    all_cves = []
+    for cve_id in sorted(cve_map.keys(), reverse=True):
+        entry = cve_map[cve_id]
+        entry.pop("_pkg_seen", None)
+        entry.pop("_ver_seen", None)
+        # Sort affected versions numerically
+        entry["affected_versions"] = sorted(
+            entry["affected_versions"],
+            key=lambda v: int(re.search(r"\d+", v).group()) if re.search(r"\d+", v) else 99
+        )
+        all_cves.append(entry)
+        if len(all_cves) >= max_results:
+            break
+
+    return all_cves
+
+
+# ===========================================================================
 # Distro registry
 # ===========================================================================
 
@@ -581,6 +790,14 @@ DISTRO_CONFIG = {
         "cve_url_template": "https://security-tracker.debian.org/tracker/{cve_id}",
         "brand_color": "#A80030",
         "version_label": "Debian versions",
+    },
+    "oracle": {
+        "name": "Oracle Linux",
+        "fetcher": fetch_oracle_cves,
+        "source_url": "https://linux.oracle.com/security/",
+        "cve_url_template": "https://linux.oracle.com/cve/{cve_id}.html",
+        "brand_color": "#C74634",
+        "version_label": "Oracle Linux versions",
     },
 }
 
